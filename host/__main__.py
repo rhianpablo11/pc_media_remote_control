@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import webbrowser
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -33,7 +34,12 @@ from host.config import (
     get_logs_dir,
     sync_installed_extension,
 )
-from host.network import detect_tailscale_info, list_lan_interfaces, resolve_primary_lan_ip
+from host.network import (
+    LanInterface,
+    detect_tailscale_info,
+    list_lan_interfaces,
+    resolve_primary_lan_ip,
+)
 from host.pairing import PairingManager, render_qr_ascii
 from host.single_instance import SingleInstanceLock
 from host.tray import SystemTrayApp
@@ -224,8 +230,8 @@ def run_doctor(port: int = 8765) -> int:
     return 0
 
 
-def main() -> int:
-    """Start the FastAPI host strictly bound or on LAN with pairing and system tray."""
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for the PC Media Control host."""
     parser = argparse.ArgumentParser(description="PC Media Control Host")
     subparsers = parser.add_subparsers(dest="subcommand")
 
@@ -290,7 +296,15 @@ def main() -> int:
         help="Host HTTP extra autorizado no cabeçalho Host (pode repetir)",
     )
     parser.add_argument(
+        "--tray",
+        dest="no_tray",
+        action="store_false",
+        default=False,
+        help="Exibe o ícone na bandeja do sistema (padrão: ativado)",
+    )
+    parser.add_argument(
         "--no-tray",
+        dest="no_tray",
         action="store_true",
         help="Não exibe o ícone na bandeja do sistema",
     )
@@ -299,6 +313,36 @@ def main() -> int:
         action="store_true",
         help="Executa sem saída para console padrão (modo background)",
     )
+    return parser
+
+
+def _resolve_startup_lan_ip(
+    override_ip: str | None = None,
+    max_wait_sec: float = 12.0,
+    poll_sec: float = 1.5,
+) -> tuple[str, list[LanInterface]]:
+    """Resolve the primary LAN IP, waiting briefly at Windows boot if Wi-Fi is still connecting."""
+    interfaces = list_lan_interfaces()
+    lan_ip, candidates = resolve_primary_lan_ip(interfaces=interfaces, override_ip=override_ip)
+    if override_ip or lan_ip != "127.0.0.1":
+        return lan_ip, candidates
+
+    deadline = time.monotonic() + max(0.0, max_wait_sec)
+    logger.info("Aguardando interface de rede da LAN ficar disponível após inicialização...")
+    while time.monotonic() < deadline:
+        time.sleep(max(0.01, poll_sec))
+        interfaces = list_lan_interfaces()
+        lan_ip, candidates = resolve_primary_lan_ip(interfaces=interfaces, override_ip=override_ip)
+        if lan_ip != "127.0.0.1":
+            logger.info("Interface de rede da LAN detectada: %s", lan_ip)
+            return lan_ip, candidates
+
+    return lan_ip, candidates
+
+
+def main() -> int:
+    """Start the FastAPI host strictly bound or on LAN with pairing and system tray."""
+    parser = build_arg_parser()
     args = parser.parse_args()
 
     # Configure rotating file logging
@@ -329,8 +373,8 @@ def main() -> int:
     interfaces: list = []
 
     if lan_mode:
-        interfaces = list_lan_interfaces()
-        lan_ip, candidates = resolve_primary_lan_ip(interfaces=interfaces, override_ip=args.ip)
+        lan_ip, candidates = _resolve_startup_lan_ip(override_ip=args.ip)
+        interfaces = candidates
 
         physical_candidates = [c for c in candidates if not c.is_virtual]
         if len(physical_candidates) > 1 and not args.headless:

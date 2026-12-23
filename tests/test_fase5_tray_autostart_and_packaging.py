@@ -40,14 +40,64 @@ def test_config_paths_and_directories() -> None:
 
 
 def test_autostart_command_generation() -> None:
+    import shlex
+
+    from host.__main__ import build_arg_parser
+
     cmd = get_startup_command()
     assert isinstance(cmd, str)
     assert "--lan" in cmd
     assert "--tray" in cmd
 
+    # Ensure every flag written to Windows Registry Run parses cleanly in host.__main__
+    tokens = shlex.split(cmd, posix=False)
+    cli_args = tokens[1:]
+    if cli_args[:2] == ["-m", "host"]:
+        cli_args = cli_args[2:]
+    parsed = build_arg_parser().parse_args(cli_args)
+    assert parsed.lan is True
+    assert parsed.no_tray is False
+
+    parsed_no_tray = build_arg_parser().parse_args(["--lan", "--no-tray"])
+    assert parsed_no_tray.no_tray is True
+
     # is_autostart_enabled should query winreg safely without crashing
     enabled = is_autostart_enabled()
     assert isinstance(enabled, bool)
+
+
+def test_resolve_startup_lan_ip_waits_for_wifi_at_boot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure boot-time startup retries briefly while Wi-Fi is still obtaining an IPv4."""
+    from host import __main__ as host_main
+    from host.network import LanInterface
+
+    wifi = LanInterface(name="Wi-Fi", ip="192.168.15.65", is_virtual=False, is_private=True)
+    calls = 0
+
+    def fake_list() -> list[LanInterface]:
+        nonlocal calls
+        calls += 1
+        return [] if calls < 3 else [wifi]
+
+    def fake_resolve(
+        interfaces: list[LanInterface] | None = None,
+        override_ip: str | None = None,
+    ) -> tuple[str, list[LanInterface]]:
+        del override_ip
+        if not interfaces:
+            return "127.0.0.1", []
+        return interfaces[0].ip, list(interfaces)
+
+    monkeypatch.setattr(host_main, "list_lan_interfaces", fake_list)
+    monkeypatch.setattr(host_main, "resolve_primary_lan_ip", fake_resolve)
+    lan_ip, candidates = host_main._resolve_startup_lan_ip(
+        override_ip=None,
+        max_wait_sec=1.0,
+        poll_sec=0.01,
+    )
+    assert lan_ip == "192.168.15.65"
+    assert len(candidates) == 1
+    assert calls == 3
 
 
 def test_single_instance_lock_mutex() -> None:
